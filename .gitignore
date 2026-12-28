@@ -1,0 +1,44 @@
+# 빌드 결과와 캐시
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.exe
+*.zip
+
+# 내려받은 도구, 가상 환경, 백업, 배포 준비 폴더
+.build_tools/
+.venv/
+venv/
+_backup_*/
+_release_*/
+
+# 로그, 임시 파일, 실행 중 만들어지는 자료
+*.log
+*.tmp
+*.bak
+*.part
+*.WebView2/
+WebView2/
+sites.json
+sites-damaged-*.json
+
+# 편집기와 개인 설정
+.vs/
+.vscode/
+.idea/
+.claude/
+.a11y-history/
+
+# 서명 키와 비밀 정보
+*.pfx
+*.pem
+*.key
+*.jks
+*.keystore
+*release.properties
+.env
+
+# 운영체제가 만드는 파일
+Thumbs.db
+desktop.ini
