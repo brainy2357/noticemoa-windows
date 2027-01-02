@@ -19,7 +19,7 @@ a = Analysis(
     ['src/app.py'],
     pathex=[],
     binaries=[(str(webview_loader), '.')],  # wx가 이름으로 직접 불러와 자동으로 찾지 못한다
-    datas=[('src/windows_privacy.txt', '.'), ('src/notice-moa.ico', '.')],
+    datas=[('src/notice-moa.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -2,6 +2,9 @@ import unittest
 from datetime import datetime, date, timedelta
 from unittest.mock import patch
 import tempfile
+import gzip
+import hashlib
+import io
 import os
 import json
 import sys
@@ -192,6 +195,56 @@ class LocalSiteTests(unittest.TestCase):
         self.assertEqual(app.next_page_url(root, url, url, 1), url + "?page=2")
         self.assertEqual(app.next_page_url(root, url, url, 2), "")
 
+    def test_first_page_full_of_old_pins(self):
+        pins = [(f"/view?id=p{i}", f"고정{i}", self.old) for i in range(10)]
+        self.pages["/list"] = rows(*pins) + '<a href="/list?page=2">2</a>'
+        self.pages["/list?page=2"] = rows(*pins, ("/view?id=1", "새 글", self.new)) + '<a href="/list?page=3">3</a>'
+        self.pages["/list?page=3"] = rows(*pins, ("/view?id=2", "옛 글", self.old)) + '<a href="/list?page=4">4</a>'
+        items, note = app.load_site(self.site("/list"))
+        self.assertEqual(([n.title for n in app.recent_notices(items)], note), (["새 글"], ""))
+
+    def test_time_limit_keeps_pages_already_read(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.pages["/list"] = rows(("/view?id=1", "하나", self.new)) + '<a href="/list?page=2">2</a>'
+        self.pages["/list?page=2"] = lambda handler: release.wait(10)
+        notices, errors, notes = app.load_all([self.site("/list")], limit=1)
+        self.assertEqual(([n.title for n in notices], errors), (["하나"], []))
+        self.assertIn(app.UNREAD, notes[0])
+
+    def test_cookie_and_compressed_sites(self):
+        import gzip
+        import zlib
+        good = rows(("/view?id=1", "정상", self.new)).encode()
+
+        def cookie(handler):
+            ready = "v=1" in (handler.headers.get("Cookie") or "")
+            handler.send_response(200 if ready else 302)
+            handler.send_header("Content-Type", "text/html")
+            if not ready:
+                handler.send_header("Set-Cookie", "v=1")
+                handler.send_header("Location", "/cookie")
+            handler.end_headers()
+            handler.wfile.write(good if ready else b"")
+
+        def packed(encoding, body):
+            def send(handler):
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/html")
+                handler.send_header("Content-Encoding", encoding)
+                handler.end_headers()
+                handler.wfile.write(body)
+            return send
+        raw = zlib.compressobj(wbits=-15)
+        self.pages.update({"/cookie": cookie, "/gzip": packed("gzip", gzip.compress(good)), "/zlib": packed("deflate", zlib.compress(good)),
+                           "/raw": packed("deflate", raw.compress(good) + raw.flush()), "/br": packed("br", good), "/bad": packed("gzip", good),
+                           "/bomb": packed("gzip", gzip.compress(bytes(app.MAX_RESPONSE + 10)))})
+        for path in ("/cookie", "/gzip", "/zlib", "/raw"):
+            self.assertEqual([n.title for n in app.load_site(self.site(path))[0]], ["정상"], path)
+        for path, message in (("/br", "지원하지 않는"), ("/bad", "풀지 못했습니다"), ("/bomb", "크기 제한")):
+            with self.assertRaisesRegex(ValueError, message):
+                app.load_site(self.site(path))
+
     # 3. http 사이트
     def test_http_and_https_links_only(self):
         result = app.parse_generic(rows(("http://a.example/view/1", "h", "2026-10-15"), ("https://a.example/view/2", "s", "2026-10-15"),
@@ -349,6 +402,92 @@ class LocalSiteTests(unittest.TestCase):
                 app.download_files(notice, files, folder, cancelled, report)
             self.assertEqual(os.listdir(folder), [])
 
+    def release(self, version, data=b"MZ" + bytes(200000), **changes):
+        name = f"NoticeMoa-Windows-{version}.exe"
+        item = {"name": name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "browser_download_url": f"{self.base}/files/{name}"}
+
+        def send(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        self.pages[f"/files/{name}"] = send
+        self.pages["/latest"] = json.dumps({"tag_name": "v" + version, "assets": [{"name": "SHA256SUMS.txt"}, {**item, **changes}]})
+
+    def test_latest_release(self):
+        with patch.object(app, "RELEASE_API", self.base + "/latest"), patch.object(app, "RELEASE_FILES", self.base + "/files/"), patch.object(app, "APP_VERSION", "1.9.0"):
+            for version in ("1.3.0", "1.9.0"):
+                self.release(version)
+                self.assertEqual(app.latest_release(), app.Release(version, False))
+            self.release("1.10.0")  # 글자가 아니라 숫자로 비교한다.
+            found = app.latest_release()
+            self.assertEqual((found.newer, found.file.name, found.file.size), (True, "NoticeMoa-Windows-1.10.0.exe", "195KB"))
+            for change in ({"name": "other.exe"}, {"digest": None}, {"digest": "sha256:12"}, {"browser_download_url": "https://evil.example/a.exe"}):
+                self.release("2.0.0", **change)
+                self.assertEqual(app.latest_release(), app.Release("2.0.0", True))  # 파일을 확인하지 못해도 새 버전은 알린다.
+            self.pages["/latest"] = '{"tag_name": "v2.0.0"}'
+            self.assertEqual(app.latest_release(), app.Release("2.0.0", True))
+            self.pages["/latest"] = '{"tag_name": "next", "assets": []}'
+            with self.assertRaisesRegex(ValueError, "버전 번호"):
+                app.latest_release()
+
+            def limited(handler):
+                handler.send_response(403)
+                handler.end_headers()
+            self.pages["/latest"] = limited
+            with self.assertRaisesRegex(ValueError, "잠시 막았습니다"):
+                app.latest_release()
+
+    def test_skipped_version(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, APPDATA=folder):
+            self.assertEqual(app.skipped_version(), "")
+            app.skip_version("2.0.0")
+            self.assertEqual(app.skipped_version(), "2.0.0")
+            Path(app.skip_path()).write_text("[1]", encoding="utf-8")
+            self.assertEqual(app.skipped_version(), "")
+
+    def test_time_limit_covers_redirects(self):
+        def moved(handler):
+            time.sleep(.4)
+            handler.send_response(302)
+            handler.send_header("Location", "/again")
+            handler.end_headers()
+        self.pages["/again"] = moved
+        start = time.monotonic()
+        with self.assertRaises(Exception) as caught:
+            app.fetch_raw(self.base + "/again", seconds=1)
+        self.assertIn("시간", app.describe_error(caught.exception))
+        self.assertLess(time.monotonic() - start, 1.5)
+
+    def test_compressed_image_over_page_limit(self):
+        data = os.urandom(app.MAX_RESPONSE + 10)
+
+        def send(handler):
+            self.seen = handler.headers["Referer"]
+            handler.send_response(200)
+            handler.send_header("Content-Encoding", "gzip")
+            handler.end_headers()
+            handler.wfile.write(gzip.compress(data, 1))
+        self.pages["/image"] = send
+        self.assertEqual(app.fetch_raw(self.base + "/image", limit=app.MAX_IMAGE, referer="https://a.kr/")[0], data)
+        self.assertEqual(self.seen, "https://a.kr/")
+        with self.assertRaisesRegex(ValueError, "3MB"):
+            app.fetch_raw(self.base + "/image")
+
+    def test_update_file_must_match_checksum(self):
+        self.release("2.0.0")
+        url = self.base + "/files/NoticeMoa-Windows-2.0.0.exe"
+        right = hashlib.sha256(b"MZ" + bytes(200000)).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, "새 버전.exe")
+            target.write_bytes(b"mine")
+            get = lambda sha256: app.download(app.new_opener(), url, url, target.name, str(target), threading.Event(), lambda *_: None, sha256)
+            with self.assertRaisesRegex(ValueError, "공개된 파일과 달라"):
+                get("0" * 64)
+            self.assertEqual((os.listdir(folder), target.read_bytes()), ([target.name], b"mine"))
+            self.assertEqual((get(right), target.stat().st_size), (str(target), 200002))
+
     def test_redirect_only_to_http(self):
         def moved(handler):
             handler.send_response(302)
@@ -397,6 +536,117 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(extract_detail('<div id="bo_v_con"></div>', base), app.EMPTY_BODY)
         eyefree = '<div class="tbl_view"><div class="tit">제목</div><div class="cont"><img src="a.png"></div><div class="arrow"><a href="?idx=1">이전글</a></div></div>'
         self.assertIn("이미지로만", extract_detail(eyefree, "https://www.eyefree.org/board/notice_view.php"))
+
+    def read(self, document, lines, fetch=None, engine=True, before=None):
+        opener = object()
+        with patch("app.ocr_engine", return_value=engine or None), patch("app.fetch_raw", side_effect=fetch or (lambda *_args, **_kw: (b"", None, ""))) as fetched, \
+                patch("app.open_image", return_value=True), patch("app.image_parts", return_value=[(b"", 1, 1, 0, 1)]), patch("app.read_words", return_value=lines):
+            article = app.make_article(app.dom(document), "https://a.kr/b/1", "https://a.kr/b/", open_url=opener)
+            if before:
+                before(article)
+            return article, app.read_images(article.images, threading.Event()) if article.images else None, fetched
+
+    def test_image_text_is_placed_after_image(self):
+        lines = [[("www.fake.kr", 0, 0, 90, 20), ("1월 2일", 100, 0, 90, 20)]]
+        article, read, fetched = self.read('<p>앞</p><p><a href="/x"><img src="a.png"></a></p><p>뒤 www.real.kr</p><div style="display:none"><img src="no.png"></div><img src="data:image/svg+xml,a">', lines)
+        self.assertEqual([call.args[0] for call in fetched.call_args_list], ["https://a.kr/b/a.png"])
+        self.assertIn('</a></p><div class="read" id="read-1" hidden></div><p>뒤', article.html)
+        self.assertIn(f'role="status">이미지 3개가 포함된 공지입니다. {app.READING}</p>', article.html)
+        self.assertTrue(article.text.endswith("앞\n뒤 www.real.kr"))
+        self.assertEqual(read.old, article.text)
+        self.assertEqual(read.text.split("\n")[2:], ["앞", "[이미지에서 읽은 글자]", "www.fake.kr 1월 2일", "[이미지 글자 끝]", "뒤 www.real.kr"])
+        self.assertEqual(read.blocks, {"read-1": "<p>[이미지에서 읽은 글자]</p><p>www.fake.kr 1월 2일</p><p>[이미지 글자 끝]</p>"})
+        self.assertIn("어긋날 수 있으니", read.note)
+        self.assertEqual([url for _, _, url in app.find_urls(read.text)], ["https://www.real.kr"])
+        self.assertIn("이미지로만", self.read('<img src="a.png">', lines)[1].note)
+        self.assertEqual(app.same_place(article.text, read.text, article.text.index("뒤") + 1), read.text.index("뒤") + 1)
+
+    def test_image_text_never_opens_addresses(self):
+        lines = [[("www.fake.kr", 0, 0, 90, 20)]]
+        for document in ('<p>글</p><img src="a.png">', '<table><tr><td><img src="a.png"></td><td>칸</td></tr></table>'):
+            read = self.read(document, lines)[1]
+            self.assertEqual((app.find_urls(read.text), app.urls_at(read.text, read.text.index("fake"))), ([], []))
+
+    def test_image_text_stays_out_of_links_and_headers(self):
+        for document, before in (('<a href="/x"><div><img src="a.png"></div></a>', "</a>"), ('<p><small><img src="a.png"></small>뒤</p>', "</p>"),
+                                 ('<table><tr><th><img src="a.png"></th></tr></table>', "</table>"), ('<table><tr><td><img src="a.png"></td></tr></table>', ">")):
+            self.assertIn(before + '<div class="read" id="read-1" hidden></div>', self.read(document, [])[0].html)
+        article, read, _ = self.read('<p><img src="a.png"><img src="b.png"><img src="c.png"></p>', [[("글자", 0, 0, 90, 20)]])
+        self.assertEqual(sorted(range(1, 4), key=lambda n: article.html.index(f'id="read-{n}"')), [1, 2, 3])
+        self.assertEqual(sorted(range(1, 4), key=lambda n: read.text.index(f"[이미지 {n}에서")), [1, 2, 3])
+
+    def test_image_text_failures_keep_body(self):
+        def broken(url, *_args):
+            if "ok" not in url:
+                raise TimeoutError
+            return b"", None, ""
+        article, read, _ = self.read('<p>글</p><img src="ok.png">' + '<img src="a.png">' * 30, [[("글자", 0, 0, 90, 20)]], broken)
+        self.assertIn("이미지 30개(2~31번째)는 글자를 읽지 못했습니다", read.note)
+        self.assertEqual(read.text.count("읽지 못했습니다"), 1)
+        self.assertEqual(app.number_ranges([1, 3, 4, 5, 9]), "1, 3~5, 9")
+        self.assertIn(app.NO_OCR, self.read('<p>글</p><img src="a.png">', [], engine=False)[1].note)
+        self.assertIn("찾지 못했습니다", self.read('<img src="a.png">', [])[1].note)
+        self.assertEqual(self.read("<p>글</p>", [])[:2], (app.Article("<div><p>글</p></div>", "글"), None))
+        with patch("app.ocr_engine", return_value=True), patch("app.fetch_raw", return_value=(b"<html>login</html>", None, "")):
+            self.assertIn("이미지 31개(1~31번째)는", app.read_images(article.images, threading.Event()).note)
+            closed = threading.Event()
+            closed.set()
+            with self.assertRaises(app.Cancelled):
+                app.read_images(article.images, closed)
+
+    def test_image_partly_read(self):
+        answers = iter([[[("앞", 0, 0, 90, 20), ("글자", 100, 0, 90, 20)]], TimeoutError()])
+        def words(*_args):
+            if isinstance(answer := next(answers), Exception):
+                raise answer
+            return answer
+        with patch("app.open_image", return_value=True), patch("app.image_parts", return_value=[(b"", 1, 1, 0, 2), (b"", 1, 1, 500, 2)]), patch("app.read_words", side_effect=words):
+            self.assertEqual(app.read_image(None, b"", 0, threading.Event()), (["앞 글자"], False))
+
+    def test_image_referer(self):
+        url = "https://a.kr/view?id=1#top"
+        self.assertEqual([app.image_referer(url, source) for source in ("https://a.kr/1.png", "https://b.kr/1.png", "http://a.kr/1.png")],
+                         ["https://a.kr/view?id=1", "https://a.kr/", ""])
+
+    def test_tidy_lines(self):
+        def line(text, left, top, width=100, height=20):
+            return [(text, left, top, width, height)]
+        table = [line("금액", 0, 32), line("구분", 0, 0), line("2027년", 300, 2), line("1,000원", 300, 30)]
+        self.assertEqual(app.tidy_lines(table), ["구분 | 2027년", "금액 | 1,000원"])
+        text = [line("가. 신청은 이메일로", 0, 0, 600), line("받습니다", 20, 30), line("나. 문의", 0, 60), line("·", 0, 90)]
+        self.assertEqual(app.tidy_lines(text), ["가. 신청은 이메일로 받습니다", "나. 문의"])
+        items = ["접수 기간은 1월 2일부터 20일까지", "문의 전화 02-123-4567", "강남구 개포동 복지관에서", "신청 대상 시각장애인"]
+        self.assertEqual(app.tidy_lines([line(item, 0, n * 30, 600) for n, item in enumerate(items)]), items)
+        columns = [line(f"{side}{n}.", left, n * 30 + shift, 400) for side, left, shift in (("왼", 0, 0), ("오", 500, 5)) for n in range(6)]
+        self.assertEqual(app.tidy_lines(columns), [f"{side}{n}." for side in "왼오" for n in range(6)])
+        self.assertEqual(app.tidy_lines([]), [])
+
+    def test_image_size(self):
+        jpeg = b"\xff\xd8\xff\xe0\x00\x10" + bytes(14) + b"\xff\xc2\x00\x11\x08" + (300).to_bytes(2, "big") + (400).to_bytes(2, "big") + bytes(9)
+        webp = b"RIFF\0\0\0\0WEBPVP8X" + bytes(8) + (399).to_bytes(3, "little") + (299).to_bytes(3, "little")
+        for raw in (jpeg, webp, b"GIF89a\x90\x01\x2c\x01", b"BM" + bytes(16) + (400).to_bytes(4, "little") + (-300).to_bytes(4, "little", signed=True)):
+            self.assertEqual(app.image_size(raw), (400, 300))
+        huge = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (60000).to_bytes(4, "big") * 2
+        for raw in (b"", b"<html>", b"\xff\xd8\xff", huge, jpeg.replace((300).to_bytes(2, "big"), b"\xff\xff").replace((400).to_bytes(2, "big"), b"\xff\xff")):
+            with self.assertRaises(ValueError), patch("app.wx.Image", side_effect=AssertionError("풀지 않는다")):
+                app.open_image(raw)
+
+    def test_image_parts(self):
+        wx = app.wx
+        image = wx.Image(1600, 21000)
+        image.SetRGB(wx.Rect(0, 0, 1600, 21000), 255, 255, 255)
+        for top in range(0, 21000, 60):  # 40점짜리 글자 줄과 20점 빈 곳
+            image.SetRGB(wx.Rect(100, top, 900, 40), 0, 0, 0)
+        parts = list(app.image_parts(image))
+        self.assertEqual((sum(part[2] for part in parts), {part[1] for part in parts}, {part[4] for part in parts}), (21000, {1600}, {1}))
+        self.assertTrue(len(parts) >= 3 and all(part[2] <= app.OCR_SIDE and (part[3] == 0 or part[3] % 60 > 40) for part in parts), [part[2:] for part in parts])
+        clear = wx.Image(100, 100)
+        clear.SetRGB(wx.Rect(0, 0, 100, 100), 255, 255, 255)
+        clear.SetAlpha(bytes(255 if 40 <= n // 100 < 60 else 0 for n in range(10000)))
+        data = io.BytesIO()
+        clear.SaveFile(data, wx.BITMAP_TYPE_PNG)
+        opened = app.open_image(data.getvalue())
+        self.assertEqual((opened.GetRed(50, 50), opened.GetRed(50, 10)), (255, 0))
 
     # 7. 본문 주소
     def test_links_show_address(self):
@@ -473,6 +723,132 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(at(text.index("없음")), [])
         self.assertEqual(at(text.index("하나")), ["https://c.kr"])
         self.assertEqual(at(len(text)), ["https://c.kr"])
+
+
+class FixTests(unittest.TestCase):
+    """1.3.2에서 고친 문제"""
+    today = date(2027, 1, 1)
+    site = app.SiteConfig("시험", "https://a.kr/list?b=1")
+
+    def read(self, *rows, tag="tr", wrap="table"):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None): return cls(2027, 1, 1, 15, tzinfo=tz)
+        body = f"<{wrap}>" + "".join(f"<{tag}>{row}</{tag}>" for row in rows) + f"</{wrap}>"
+        with patch("app.datetime", Clock):
+            return [(n.title, f"{n.date:%Y-%m-%d}") for n in app.parse_generic(body, self.site)]
+
+    @staticmethod
+    def link(number, title):
+        return f'<a href="/view?id={number}">{title}</a>'
+
+    def test_posted_date_is_not_title_or_deadline(self):
+        link = self.link
+        for row, tag, wrap in (
+                (link(1, "2027-03-02 개강") + "<span>2026-12-30</span>", "li", "ul"),
+                (link(1, "2026-11-02 개강") + "<span>작성일: 2026-12-30 10:20</span>", "li", "ul"),
+                (link(1, "2026-11-02 <b>개강</b>") + "<p>홍길동 / 2026-12-30</p>", "li", "ul"),
+                ('<a href="/view?id=1"><strong>2026-11-02 개강</strong><em>2026. 12. 30.</em></a>', "li", "ul"),
+                (f"<td>{link(1, '2026-11-02 개강')}</td><td>10/12</td><td>2026-12-30</td><td>2027-01-20</td>", "tr", "table"),
+                (f"<td>{link(1, '2026-11-02 개강')}</td><td class='td_date'>2026-12-30</td><td>2026-12-31</td>", "tr", "table")):
+            self.assertEqual([day for _, day in self.read(row, tag=tag, wrap=wrap)], ["2026-12-30"], row)
+
+    def test_today_shown_as_clock_and_short_dates(self):
+        row = lambda number, day: f"<td>{self.link(number, f'글{number}')}</td><td>7</td><td class='td_datetime'>{day}</td>"
+        plain = lambda number, day: row(number, day).replace(" class='td_datetime'", "")
+        self.assertEqual(self.read(row(1, "14:30"), row(2, "2026-12-30")), [("글1", "2027-01-01"), ("글2", "2026-12-30")])
+        self.assertEqual(self.read(row(1, "09:05"), row(2, "12-31"), row(3, "26.12.30")), [("글1", "2027-01-01"), ("글2", "2026-12-31"), ("글3", "2026-12-30")])
+        self.assertEqual(self.read(f'<td>{self.link(1, "글1")}</td><td class="td_datetime">14:30</td>'), [("글1", "2027-01-01")])
+        self.assertEqual(self.read(plain(1, "14:30"), plain(2, "2026-12-30")), [("글1", "2027-01-01"), ("글2", "2026-12-30")])
+        self.assertEqual(self.read(plain(1, "14:30")), [])  # 시각이 게시일이라는 근거가 없다
+        self.assertEqual(self.read(plain(1, "3/5"), plain(2, "10-12"), row(3, "99-99")), [])
+
+    def test_column_names_tell_the_posted_date(self):
+        head = lambda *names: "".join(f"<th>{name}</th>" for name in names)
+        row = lambda *cells: f"<td>{self.link(1, '행사')}</td>" + "".join(f"<td>{cell}</td>" for cell in cells)
+        for names, cells in ((("행사일", "작성일"), ("2026-12-10", "2026-12-30")), (("작성일", "행사일"), ("2026-12-30", "2026-12-31")),
+                             (("등록일", "마감일"), ("2026-12-30", "2026-12-31")), (("인원", "날짜"), ("10-12", "12-30")), (("작성일", "접수 기간"), ("2026-12-30", "2026-12-01 ~ 2026-12-31")),
+                             (("작성일", "시간"), ("2026-12-30", "14:30"))):
+            self.assertEqual(self.read(head("제목", *names), row(*cells)), [("행사", "2026-12-30")], names)
+        self.assertEqual(self.read(head("제목", "작성일"), row("09:10")), [("행사", "2027-01-01")])
+        self.assertEqual(self.read(row("2026-12-10", "2026-12-30")), [("행사", "2026-12-30")])
+
+    def test_layout_row_is_not_a_notice(self):
+        inner = f"<table><tr><td>{self.link(1, '짧은')}</td><td>2026-12-31</td></tr><tr><td>{self.link(2, '훨씬 긴 예전 제목')}</td><td>2026-01-01</td></tr></table>"
+        self.assertEqual(self.read(f"<td>{inner}</td>"), [("짧은", "2026-12-31"), ("훨씬 긴 예전 제목", "2026-01-01")])
+        self.assertEqual(self.read(self.link(1, "카드") + "<ul><li>작성일 2026-12-30</li><li>조회 3</li></ul>", tag="article", wrap="div"), [("카드", "2026-12-30")])
+
+    def test_korean_charsets(self):
+        text = "똠방각하 공지"
+        for body, charset in ((text.encode("cp949"), "euc-kr"), (b'<meta charset="euc-kr">' + text.encode("cp949"), None), (text.encode("cp949"), None),
+                              (b'<meta http-equiv="Content-Type" content="text/html; charset=ks_c_5601-1987">' + text.encode("cp949"), None),
+                              (text.encode(), None), (text.encode(), "no-such-charset"), (text.encode(), "utf-8")):
+            self.assertTrue(app.decode_page(body, charset).endswith(text), (body, charset))
+        self.assertIn("공지", app.decode_page("공지 ".encode() + b"\xff", None))
+
+    def test_end_of_body_is_kept(self):
+        for body, text in (("신청: https://a.kr/?a=1&b=2", "신청: https://a.kr/?a=1&b=2"), ("<p>앞</p>문의 R&D", "앞\n문의 R&D")):
+            self.assertEqual(app.make_article(app.dom(body), "https://a.kr", "https://a.kr").text, text)
+
+    def detail(self, title, document, url="https://a.kr/v?id=1"):
+        with patch("app.fetch_page", return_value=(document, url)):
+            return app.load_notice_detail(app.Notice("시험", title, "나", datetime(2026, 12, 30), url))
+
+    def test_welbook_other_menu_and_broken_rows(self):
+        good = {"contentId": 1, "contentTitle": None, "creationDate": datetime.now().timestamp() * 1000, "menuId": 3}
+        site = app.SiteConfig("자료실", "https://nvda.or.kr/voicewith/board/list?menuId=3")
+        with patch("app.fetch", return_value=json.dumps([good, dict(good, creationDate=None), dict(good, contentId=None), None])) as fetch:
+            notices, errors, _ = app.load_all([site])
+        self.assertEqual(([(n.title, n.url[-8:]) for n in notices], errors), ([(app.NO_TITLE, "menuId=3")], []))
+        self.assertEqual(fetch.call_args.args[1]["menuId"], "3")
+
+    def test_many_links_open_quickly(self):
+        body = '<div id="bo_v_con"><div>' + "".join(f'<p><a href="/v?id={i}">도서 {i}</a> 설명</p>' for i in range(3000)) + '</div></div>'
+        files = '<section id="bo_v_file">' + "".join(f'<a href="/download.php?no={i}"><strong>{i}.hwp</strong></a>' for i in range(300)) + "</section>"
+        started = time.monotonic()
+        self.assertEqual(len(app.find_files(app.dom(body + files), "https://a.kr/v")), 300)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_macro_files_and_symbol_titles(self):
+        self.assertTrue(all(map(app.is_risky, ("a.docm", "a.XLSM", "a.pptm", "a.py", "a.rdp"))))
+        self.assertFalse(any(map(app.is_risky, ("a.docx", "a.xlsx", "a.hwp"))))
+        self.assertEqual((app.same_title("★☆", "다른 글"), app.same_title("★☆", "글 ★☆")), (False, True))
+
+    def test_digit_first_extensions(self):
+        box = "".join(f'<li><a href="/download.php?no={i}"><strong>{name}</strong></a></li>' for i, name in enumerate(("가.7z", "나.3gp", "다.hwp", "라 1.25")))
+        self.assertEqual([f.name for f in app.find_files(app.dom(f'<section id="bo_v_file">{box}</section>'), "https://a.kr/v")], ["가.7z", "나.3gp", "다.hwp"])
+
+    def test_attachment_problem_does_not_hide_body(self):
+        page = ('<h1>제목</h1><script>initParam.downList = %s;</script><table><tr><td class="cont">본문</td></tr></table>')
+        row = '[{"brdId":"G","seq":"7","fileSeq":"2","fileSize":%s,"oriFileNm":"a.pdf","fileTp":"A"}]'
+        url = "https://www.i-sh.co.kr/v/view.do?seq=7"
+        for size, shown in (('"2048"', "a.pdf (2KB)"), ('""', "a.pdf"), ("null", "a.pdf")):
+            self.assertEqual([f.display for f in self.detail("제목", page % (row % size), url).files], [shown])
+        broken = self.detail("제목", page % "[{'a':1}]", url)
+        self.assertEqual((broken.files, broken.text), ((), app.NO_FILES + "\n\n본문"))
+
+    def test_comment_count_and_hidden_files(self):
+        title = '행사 안내 <span class="sound_only">댓글</span><span class="cnt_cmt">3</span><span class="sound_only">개</span>'
+        self.assertEqual(self.read(f"<td>{self.link(1, title)}</td><td>2026-12-30</td>"), [("행사 안내", "2026-12-30")])
+        self.assertEqual(app.link_title(app.dom('<a><span class="sound_only">공지 보기</span></a>').children[0]), "공지 보기")
+        page = '<h1>행사 안내</h1><div id="bo_v_con">글</div><section id="bo_v_file">첨부<a href="/download.php?no=1"><strong>a.hwp</strong></a></section>'
+        self.assertEqual(len(self.detail("행사 안내 [3]", page).files), 1)
+        other = self.detail("다른 글", page)
+        self.assertEqual((other.verified, other.files), (False, ()))
+        self.assertIn(app.UNSURE_FILES.format(1), other.text)
+        self.assertIn(app.UNSURE_FILES.format(1), other.html)
+
+    def test_failed_sites_keep_old_notices(self):
+        today = datetime.now(app.KST).replace(tzinfo=None)
+        make = lambda source, number, title="글": app.Notice(source, f"{title}{number}", "나", today, f"https://{source}.kr/{number}")
+        sites = [app.SiteConfig(name, f"https://{name}.kr") for name in "ab"]
+        old = [make("a", 1), make("b", 1), make("b", 2)]
+        names = lambda result: ([f"{n.source}{n.title}" for n in result[0]], result[1])
+        self.assertEqual(names(app.keep_failed(old, [make("a", 3)], sites, ["b: 오류"])), (["a글3", "b글1", "b글2"], 2))
+        self.assertEqual(names(app.keep_failed(old, [], sites, ["알 수 없는 오류"])), (["a글1", "b글1", "b글2"], 3))
+        self.assertEqual(names(app.keep_failed(old, [], sites[:1], ["a: 오류"])), (["a글1"], 1))
+        self.assertEqual(names(app.keep_failed(old, [make("b", 1)], sites, [], [f"b: 2번째 쪽부터 {app.UNREAD} (오류)", "a: 최근 30건까지만 읽었습니다"])), (["b글1", "b글2"], 1))
+        self.assertEqual(names(app.keep_failed(old, [make("a", 1, "새")], sites, [])), (["a새1"], 0))
 
 
 class SettingsTests(unittest.TestCase):
